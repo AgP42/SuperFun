@@ -21,11 +21,12 @@ var BEST = {
 
 var STATS_VER = 2; // bump when a record's meaning changes (needs migration)
 
-function emptyStats() { return {best: {}, gallery: [], counters: {}, showBest: true, names: {}, emojis: {}, ver: STATS_VER}; }
+function emptyStats() { return {best: {}, bestRuns: {}, gallery: [], counters: {}, showBest: true, names: {}, emojis: {}, ver: STATS_VER}; }
 function normalize(s) {
   s = s || {};
   var out = {
     best: s.best && typeof s.best === 'object' ? s.best : {},
+    bestRuns: s.bestRuns && typeof s.bestRuns === 'object' ? s.bestRuns : {},
     gallery: Array.isArray(s.gallery) ? s.gallery : [],
     counters: s.counters && typeof s.counters === 'object' ? s.counters : {},
     showBest: s.showBest !== false,
@@ -63,6 +64,32 @@ function recordBest(stats, game, diff, value) {
   return {stats: ns, isBest: isBest, made: made};
 }
 
+// Per-RUN record (2048): each game run owns at most one top-3 slot, keyed by `runId`,
+// and improves it in place. `best[game][diff]` stays the plain number list everyone
+// else reads; `bestRuns` keeps the owner of each slot (null = legacy entry, owner unknown).
+function recordRun(stats, game, diff, runId, value) {
+  var meta = BEST[game];
+  if (!meta || typeof value !== 'number' || isNaN(value) || !runId) return {stats: stats, isBest: false, made: false};
+  var ns = clone(stats);
+  if (!ns.best[game]) ns.best[game] = {};
+  if (!ns.bestRuns) ns.bestRuns = {};
+  if (!ns.bestRuns[game]) ns.bestRuns[game] = {};
+  var plain = ns.best[game][diff] || [];
+  var list = ns.bestRuns[game][diff];
+  if (!Array.isArray(list) || list.length !== plain.length) list = plain.map(function (v) { return {v: v, id: null}; });
+  var prevTop = plain.length ? plain[0] : null;
+  var better = function (a, b) { return meta.dir === 'high' ? a > b : a < b; };
+  var mine = null;
+  for (var i = 0; i < list.length; i++) if (list[i].id === runId) { mine = list[i]; break; }
+  if (mine) { if (better(value, mine.v)) mine.v = value; } else list.push({v: value, id: runId});
+  list.sort(function (a, b) { return meta.dir === 'high' ? b.v - a.v : a.v - b.v; });
+  list = list.slice(0, 3);
+  ns.bestRuns[game][diff] = list;
+  ns.best[game][diff] = list.map(function (e) { return e.v; });
+  var made = list.some(function (e) { return e.id === runId; });
+  return {stats: ns, isBest: prevTop === null || better(value, prevTop), made: made};
+}
+
 function addGallery(stats, key) {
   if (stats.gallery.indexOf(key) !== -1) return stats;
   var ns = clone(stats); ns.gallery.push(key); return ns;
@@ -76,7 +103,7 @@ function setShowBest(stats, v) { var ns = clone(stats); ns.showBest = !!v; retur
 var BADGES = [
   {id: 'r2048', label: 'Reached 2048', hint: 'Make the 2048 tile', test: function (s) { return anyBestAtLeast(s, '2048', 2048); }},
   {id: 'pegperfect', label: 'Peg-perfect', hint: 'Finish on one peg on all 3 shapes', test: function (s) { return bestValue(s, 'peg', 'easy') === 1 && bestValue(s, 'peg', 'medium') === 1 && bestValue(s, 'peg', 'hard') === 1; }},
-  {id: 'nonoall', label: 'Gallery complete', hint: 'Solve every Nonogram picture', test: function (s, ctx) { return s.gallery.length >= (ctx && ctx.nonoTotal ? ctx.nonoTotal : 66); }},
+  {id: 'nonoall', label: 'Gallery complete', hint: 'Solve every Nonogram picture', test: function (s, ctx) { return s.gallery.length >= (ctx && ctx.nonoTotal ? ctx.nonoTotal : 103); }},
   {id: 'minesweeper', label: 'Bomb squad', hint: 'Clear a minefield on every level', test: function (s) { return (s.counters.mines_easy || 0) > 0 && (s.counters.mines_medium || 0) > 0 && (s.counters.mines_hard || 0) > 0; }},
   {id: 'sudokuflaw', label: 'Flawless Sudoku', hint: 'Solve a Hard Sudoku with no hints', test: function (s) { return bestValue(s, 'sudoku', 'hard') === 0; }},
   {id: 'mmhard', label: 'Codebreaker', hint: 'Crack a Hard Mastermind code', test: function (s) { return topOf(s, 'mm', 'hard').length > 0; }},
@@ -93,7 +120,7 @@ function computeBadges(stats, ctx) {
 
 module.exports = {
   BEST: BEST, emptyStats: emptyStats, normalize: normalize,
-  topOf: topOf, bestValue: bestValue, recordBest: recordBest,
+  topOf: topOf, bestValue: bestValue, recordBest: recordBest, recordRun: recordRun,
   addGallery: addGallery, bumpCounter: bumpCounter, setShowBest: setShowBest,
   BADGES: BADGES, computeBadges: computeBadges,
 };

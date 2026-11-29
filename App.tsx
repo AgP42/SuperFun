@@ -80,14 +80,17 @@ const C4CELL = fitCell(7, 6, 300, 96);
 const UCELL = Math.max(16, Math.floor((Math.min(SCREEN_W - 16, SCREEN_H - 250, 720) - 30) / 9)); // Ultimate TTT: 9×9 (−30 for sub-board margins + borders)
 const gridCell = (cols: number, maxW: number) => Math.floor(Math.min(SCREEN_W - 24, maxW) / cols);
 
-type Diff = keyof typeof DIFFICULTIES;
+type SDiff = keyof typeof DIFFICULTIES;     // Sudoku: easy · medium · hard · expert · extreme
+type Diff = 'easy' | 'medium' | 'hard';      // every other game
+const SUDOKU_ORDER: SDiff[] = ['easy', 'medium', 'hard', 'expert', 'extreme'];
+const toDiff = (d: SDiff | string): Diff => (d === 'easy' || d === 'medium' ? d : 'hard');
 type Mode = 'ai' | '2p' | 'multi'; // vs SuperFun · two humans · 3–4 humans hot-seat
 type Names = {p1: string; p2: string; p3: string; p4: string};
 type GameKey = 'sudoku' | 'ttt' | 'c4' | 'mines' | 'nono' | 'uttt' | 'words' | '2048' | 'taquin' | 'mm' | 'peg' | 'memory' | 'reversi' | 'checkers' | 'dots' | 'pig' | 'snakes' | 'dames' | 'battle' | 'chess' | 'dice';
 type Screen =
   | {name: 'home'}
   | {name: 'records'}
-  | {name: 'sudoku'; diff: Diff}
+  | {name: 'sudoku'; diff: SDiff}
   | {name: 'ttt'; diff: Diff; mode: Mode; names: Names; emojis?: Names}
   | {name: 'c4'; diff: Diff; mode: Mode; names: Names; emojis?: Names}
   | {name: 'uttt'; diff: Diff; mode: Mode; names: Names; emojis?: Names}
@@ -115,7 +118,7 @@ type GameSave = {
   game: string; // one of the GameKey ids
   key: string; // checksum of the base puzzle, or RESUME_KEY for the auto-resume slot
   ts: number; // saved-at epoch ms
-  diff: Diff;
+  diff: SDiff; // Sudoku may store expert/extreme; other games only easy/medium/hard
   label: string; // short human summary shown in the list
   data: any; // game-specific payload
 };
@@ -127,6 +130,15 @@ type GameSave = {
 const RESUME_KEY = 'resume';
 let _resumeSnap: (() => GameSave | null) | null = null;
 let _persistResume: ((sv: GameSave) => Promise<void>) | null = null;
+// Header "New" drops the current game's resume slot (an abandoned game shouldn't be offered back) —
+// but only when THIS game instance wrote or continued that slot, never an older unplayed one.
+let _dropResume: (() => void) | null = null;
+let _resumeOwned = false;
+// Header save feedback: 'ok' = "Saved ✓", 'dropped' = the oldest of 10 made room, 'wait' = SuperFun is moving.
+type SaveFb = 'ok' | 'dropped' | 'wait';
+let _onSaved: ((fb: SaveFb) => void) | null = null;
+const saveBlocked = () => { if (_onSaved) _onSaved('wait'); };
+const manualCount = (saves: GameSave[]) => saves.filter(x => x.key !== RESUME_KEY).length;
 // Awaitable: the ✕ path awaits this so the disk write lands before the plugin tears down.
 async function flushResume(): Promise<void> {
   try { const gs = _resumeSnap && _resumeSnap(); if (gs && _persistResume) await _persistResume(gs); } catch (e) { /* never block leaving */ }
@@ -134,12 +146,21 @@ async function flushResume(): Promise<void> {
 // Register the current game's snapshot; the closure always sees latest state.
 function useResume(fn: () => GameSave | null): void {
   const ref = useRef(fn); ref.current = fn;
-  useEffect(() => { _resumeSnap = () => ref.current(); return () => { _resumeSnap = null; }; }, []);
+  useEffect(() => { _resumeOwned = false; _resumeSnap = () => ref.current(); return () => { _resumeSnap = null; }; }, []);
 }
 // Build a resume GameSave (or null if there's nothing worth resuming).
-function resumeSave(game: string, diff: Diff, live: boolean, label: string, data: any): GameSave | null {
+function resumeSave(game: string, diff: SDiff, live: boolean, label: string, data: any): GameSave | null {
   return live ? {game, key: RESUME_KEY, ts: Date.now(), diff, label: '▶ Resume — ' + label, data} : null;
 }
+
+// A loaded save keeps the difficulty it was made at (records/counters go there,
+// not to the session's difficulty). Falls back when the stored value is unknown.
+const saveDiff = (sv: GameSave, fallback: Diff): Diff => (sv && (sv.diff === 'easy' || sv.diff === 'medium' || sv.diff === 'hard') ? sv.diff : fallback);
+const saveSDiff = (sv: GameSave, fallback: SDiff): SDiff => (sv && sv.diff && (DIFFICULTIES as any)[sv.diff] ? sv.diff : fallback);
+// Sudoku generation (Expert/Extreme always return a grid; the JS just can't say so to TS).
+const GEN_WAIT = 'Please wait a few seconds for the grid generation…';
+const GEN_PAINT_MS = 120; // lets the e-ink screen show GEN_WAIT before the (blocking) generation
+const genSudoku = (d: SDiff) => generate(d) as {puzzle: Int8Array; solution: Int8Array};
 
 const bit = (d: number) => 1 << d;
 
@@ -229,7 +250,9 @@ const RULES: Record<GameKey, {title: string; lines: string[]}> = {
       'Tap a cell, then tap an Answer to place a value (tap it again to clear).',
       'Notes add small pencil candidates — only on an empty cell.',
       'Check answers flags wrong entries; Give 1 answer reveals a correct cell.',
-      'Save keeps a grid in memory (up to 10) to come back to later.',
+      'Restart (top bar) clears all your answers and notes back to the starting clues — tap it, then Confirm?. New board gives a fresh puzzle.',
+      'Hard (and Expert / Extreme next to it) is graded by the technique it needs: Hard needs pairs/triples, X-Wing or XY-Wing; Expert needs "what if" chains (if this cell were 3, a contradiction follows); Extreme needs chains nested inside chains, the level of the hardest published Sudokus.',
+      'Save keeps a grid (up to 10) to come back to later; the 11th replaces the oldest.',
     ],
   },
   c4: {
@@ -466,6 +489,8 @@ function App(): React.JSX.Element {
     showBest: stats.showBest,
     best: (game: string, diff: string) => STATS.bestValue(stats, game, diff),
     record: (game: string, diff: string, val: number) => mutateStats(s => STATS.recordBest(s, game, diff, val).stats),
+    // Improve this run's own entry instead of adding another (2048: one slot per game run).
+    recordRun: (game: string, diff: string, runId: string, val: number) => mutateStats(s => STATS.recordRun(s, game, diff, runId, val).stats),
     markPicture: (key: string) => mutateStats(s => STATS.addGallery(s, key)),
     pictures: stats.gallery as string[],
     counter: (key: string) => mutateStats(s => STATS.bumpCounter(s, key)),
@@ -474,26 +499,33 @@ function App(): React.JSX.Element {
 
   // Update state AND persist. Same (game,key) updates in place; new one is
   // prepended; each game keeps at most 10 (oldest dropped).
-  const mutate = (fn: (prev: GameSave[]) => GameSave[]) =>
-    setSaves(prev => {
-      const next = fn(prev);
-      persistSaves(next);
-      return next;
-    });
-  const addSave = (sv: GameSave) =>
-    mutate(prev => {
-      const i = prev.findIndex(x => x.game === sv.game && x.key === sv.key);
-      let next = i >= 0 ? prev.map((x, k) => (k === i ? sv : x)) : [sv, ...prev];
-      const cnt: {[g: string]: number} = {};
-      // Cap MANUAL saves at 10 per game; the auto-resume slot is always kept, never competes.
-      next = next.filter(x => { if (x.key === RESUME_KEY) return true; cnt[x.game] = (cnt[x.game] || 0) + 1; return cnt[x.game] <= 10; });
-      return next;
-    });
+  // All writers go through savesRef synchronously, so a delete + save in the same tick can't lose either.
+  const mutate = (fn: (prev: GameSave[]) => GameSave[]) => {
+    const next = fn(savesRef.current);
+    savesRef.current = next;
+    setSaves(next);
+    return persistSaves(next);
+  };
+  const addSave = (sv: GameSave) => {
+    const prev = savesRef.current;
+    const i = prev.findIndex(x => x.game === sv.game && x.key === sv.key);
+    let next = i >= 0 ? prev.map((x, k) => (k === i ? sv : x)) : [sv, ...prev];
+    const cnt: {[g: string]: number} = {};
+    // Cap MANUAL saves at 10 per game; the auto-resume slot is always kept, never competes.
+    next = next.filter(x => { if (x.key === RESUME_KEY) return true; cnt[x.game] = (cnt[x.game] || 0) + 1; return cnt[x.game] <= 10; });
+    const dropped = i < 0 && manualCount(prev.filter(x => x.game === sv.game)) >= 10;
+    savesRef.current = next;
+    setSaves(next);
+    persistSaves(next);
+    if (_onSaved) _onSaved(dropped ? 'dropped' : 'ok');
+  };
   const delSave = (game: string, key: string) => mutate(prev => prev.filter(x => !(x.game === game && x.key === key)));
   savesRef.current = saves;
+  _dropResume = () => { if (_resumeOwned && screen.name !== 'home' && screen.name !== 'records') { _resumeOwned = false; delSave(screen.name, RESUME_KEY); } };
   // Leaving a game flushes its snapshot here. Writes from the ref and RETURNS the
   // persist promise so the ✕ handler can await the disk write before teardown.
   _persistResume = (gs: GameSave) => {
+    _resumeOwned = true; // this game instance now owns the slot
     const prev = savesRef.current;
     const i = prev.findIndex(x => x.game === gs.game && x.key === gs.key);
     let next = i >= 0 ? prev.map((x, k) => (k === i ? gs : x)) : [gs, ...prev];
@@ -513,8 +545,9 @@ function App(): React.JSX.Element {
   const saveEmojis = (e: Names) => mutateStats(s => ({...s, emojis: e}));
 
   const home = () => setScreen({name: 'home'});
-  const play = (g: GameKey, d: Diff, m: Mode, names: Names, emojis: Names, players?: number) => {
+  const play = (g: GameKey, d0: SDiff, m: Mode, names: Names, emojis: Names, players?: number) => {
     mutateStats(s => STATS.bumpCounter(STATS.bumpCounter(s, 'plays'), 'plays_' + g));
+    const d: SDiff = g === 'sudoku' ? d0 : toDiff(d0);
     if (g === 'dots') setScreen({name: 'dots', diff: d, mode: m, names, emojis, players} as Screen);
     else if (g === 'memory' || g === 'pig' || g === 'snakes') setScreen({name: g, diff: d, names, emojis, players} as Screen);
     else if (DUEL[g]) setScreen({name: g, diff: d, mode: m, names, emojis} as Screen);
@@ -782,6 +815,9 @@ function SavedModal({saves, onLoad, onDelete, onClose}: {
 }): React.JSX.Element {
   const resume = saves.find(x => x.key === RESUME_KEY);
   const manual = saves.filter(x => x.key !== RESUME_KEY);
+  // Continue only "owns" the slot if the game accepted it — games close this modal on a successful load only.
+  const pendingResume = useRef(false);
+  useEffect(() => () => { if (pendingResume.current) _resumeOwned = true; }, []);
   return (
     <View style={s.modalWrap}>
       <View style={s.modalCard}>
@@ -791,7 +827,7 @@ function SavedModal({saves, onLoad, onDelete, onClose}: {
               <Text style={s.savedText}>{resume.label}</Text>
               <Text style={s.savedSub}>left off {fmtTs(resume.ts)}</Text>
             </View>
-            <Pressable style={[s.savedBtn, s.resumeBtn]} onPress={() => onLoad(resume)}><Text style={[s.savedBtnText, s.solidText]}>Continue</Text></Pressable>
+            <Pressable style={[s.savedBtn, s.resumeBtn]} onPress={() => { pendingResume.current = true; onLoad(resume); }}><Text style={[s.savedBtnText, s.solidText]}>Continue</Text></Pressable>
             <Pressable style={s.savedBtn} onPress={() => onDelete(resume.key)}><Text style={s.savedBtnText}>Delete</Text></Pressable>
           </View>
         ) : null}
@@ -806,13 +842,13 @@ function SavedModal({saves, onLoad, onDelete, onClose}: {
                   <Text style={s.savedText}>{sv.label} · #{sv.key}</Text>
                   <Text style={s.savedSub}>saved {fmtTs(sv.ts)}</Text>
                 </View>
-                <Pressable style={s.savedBtn} onPress={() => onLoad(sv)}><Text style={s.savedBtnText}>Load</Text></Pressable>
+                <Pressable style={s.savedBtn} onPress={() => { pendingResume.current = false; onLoad(sv); }}><Text style={s.savedBtnText}>Load</Text></Pressable>
                 <Pressable style={s.savedBtn} onPress={() => onDelete(sv.key)}><Text style={s.savedBtnText}>Delete</Text></Pressable>
               </View>
             ))}
           </ScrollView>
         )}
-        <Pressable style={s.modalBtn} onPress={onClose}><Text style={s.modalBtnText}>Close</Text></Pressable>
+        <Pressable style={s.modalBtn} onPress={() => { pendingResume.current = false; onClose(); }}><Text style={s.modalBtnText}>Close</Text></Pressable>
       </View>
     </View>
   );
@@ -886,7 +922,7 @@ const MULTI_SECTIONS: Array<{title: string; mode: Mode; games: GameKey[]}> = [
 ];
 
 const DIFF_HINT: Record<GameKey, string> = {
-  sudoku: 'Difficulty sets how many clues you start with (Easy ≈40 · Medium ≈32 · Hard ≈26).',
+  sudoku: 'Easy & Medium: singles only. Hard needs pairs, X-Wing or XY-Wing. Expert needs "what if" chains. Extreme needs chains inside chains — among the hardest Sudokus known.',
   ttt: 'Difficulty sets how sharp SuperFun plays (Easy random · Medium tough · Hard unbeatable).',
   c4: 'Difficulty sets how far ahead SuperFun thinks (Easy light · Medium solid · Hard tough).',
   uttt: 'Difficulty sets how hard SuperFun searches (Easy loose · Medium solid · Hard tough).',
@@ -1153,20 +1189,33 @@ function GameIcon({game, size, color}: {game: GameKey; size: number; color: stri
 }
 
 // Shared game header — one consistent order everywhere:
-// ‹ Menu · <title> · [Undo] [Save] [Saved] [Rules] [New] [✕]
-function GameHeader({title, onMenu, onUndo, onSave, savedCount, onShowSaved, onRules, onNew}: {
+// ‹ Menu · <title> · [Undo] [Save] [Saved] [Rules] [Restart] [New] [✕]
+function GameHeader({title, onMenu, onUndo, onSave, savedCount, onShowSaved, onRules, onNew, newLabel, onRestart, restartArmed}: {
   title: string; onMenu: () => void; onUndo?: () => void; onSave?: () => void; savedCount?: number; onShowSaved?: () => void; onRules?: () => void; onNew?: () => void;
+  newLabel?: string; onRestart?: () => void; restartArmed?: boolean;
 }): React.JSX.Element {
+  const [saved, setSaved] = useState<'' | SaveFb>('');
+  const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    _onSaved = fb => {
+      setSaved(fb);
+      if (savedTimer.current) clearTimeout(savedTimer.current);
+      savedTimer.current = setTimeout(() => setSaved(''), 2000);
+    };
+    return () => { _onSaved = null; if (savedTimer.current) clearTimeout(savedTimer.current); };
+  }, []);
   return (
     <View style={s.header}>
       <Pressable style={s.iconBtn} onPress={async () => { await flushResume(); onMenu(); }}><Text style={s.iconText}>‹ Menu</Text></Pressable>
       <Text style={s.gameTitle} numberOfLines={1}>{title}</Text>
-      <View style={{flexDirection: 'row'}}>
+      {/* wraps onto a 2nd line on narrow screens (Nomad / A5X) instead of pushing ✕ off-screen */}
+      <View style={s.headerBtns}>
         {onUndo ? <Pressable style={s.iconBtn} onPress={onUndo}><Text style={s.iconText}>↶ Undo</Text></Pressable> : null}
-        {onSave ? <Pressable style={s.iconBtn} onPress={onSave}><Text style={s.iconText}>Save</Text></Pressable> : null}
-        {onShowSaved ? <Pressable style={s.iconBtn} onPress={onShowSaved}><Text style={s.iconText}>Saved ({savedCount})</Text></Pressable> : null}
+        {onSave ? <Pressable style={s.iconBtn} onPress={onSave}><Text style={s.iconText}>{saved === 'ok' || saved === 'dropped' ? 'Saved ✓' : saved === 'wait' ? 'Wait…' : 'Save'}</Text></Pressable> : null}
+        {onShowSaved ? <Pressable style={s.iconBtn} onPress={onShowSaved}><Text style={s.iconText}>{saved === 'dropped' ? 'Oldest out' : `Saved (${savedCount})`}</Text></Pressable> : null}
         {onRules ? <Pressable style={s.iconBtn} onPress={onRules}><Text style={s.iconText}>Rules</Text></Pressable> : null}
-        {onNew ? <Pressable style={s.iconBtn} onPress={onNew}><Text style={s.iconText}>New</Text></Pressable> : null}
+        {onRestart ? <Pressable style={[s.iconBtn, restartArmed && s.solidBtn]} onPress={onRestart}><Text style={[s.iconText, restartArmed && s.solidText]}>{restartArmed ? 'Confirm?' : 'Restart'}</Text></Pressable> : null}
+        {onNew ? <Pressable style={s.iconBtn} onPress={() => { if (_dropResume) _dropResume(); onNew(); }}><Text style={s.iconText}>{newLabel || 'New'}</Text></Pressable> : null}
         <Pressable style={s.iconBtn} onPress={async () => { await flushResume(); PluginManager.closePluginView(); }}><Text style={s.iconText}>✕</Text></Pressable>
       </View>
     </View>
@@ -1174,15 +1223,24 @@ function GameHeader({title, onMenu, onUndo, onSave, savedCount, onShowSaved, onR
 }
 
 const EMOJI_CHOICES = ['🐱', '🐶', '🦊', '🐼', '🦁', '🐸', '🐧', '🐵', '⭐', '❤️', '⚡', '🚀'];
-function Home({onPlay, onRecords, initialNames, onNames, initialEmojis, onEmojis}: {onPlay: (g: GameKey, d: Diff, m: Mode, names: Names, emojis: Names, players?: number) => void; onRecords: () => void; initialNames: Names; onNames: (n: Names) => void; initialEmojis: Names; onEmojis: (e: Names) => void}): React.JSX.Element {
+function Home({onPlay, onRecords, initialNames, onNames, initialEmojis, onEmojis}: {onPlay: (g: GameKey, d: SDiff, m: Mode, names: Names, emojis: Names, players?: number) => void; onRecords: () => void; initialNames: Names; onNames: (n: Names) => void; initialEmojis: Names; onEmojis: (e: Names) => void}): React.JSX.Element {
   const [tab, setTab] = useState<'solo' | 'multi'>('solo');
   const [sel, setSel] = useState<{game: GameKey; mode: Mode}>({game: 'sudoku', mode: 'ai'});
-  const [diff, setDiff] = useState<Diff>('medium');
+  const [sdiff, setDiff] = useState<SDiff>('medium');
+  const diff: SDiff = sel.game === 'sudoku' ? sdiff : toDiff(sdiff); // Expert/Extreme exist for Sudoku only
   const [p1, setP1] = useState(initialNames.p1);
   const [p2, setP2] = useState(initialNames.p2);
   const [p3, setP3] = useState(initialNames.p3);
   const [p4, setP4] = useState(initialNames.p4);
   const [emojis, setEmojis] = useState<string[]>([initialEmojis.p1, initialEmojis.p2, initialEmojis.p3, initialEmojis.p4]);
+  // stats.json loads async: Home's first render sees the defaults. Re-sync when the
+  // remembered names/emojis land, else the first Start writes the defaults back over them.
+  const nKey = [initialNames.p1, initialNames.p2, initialNames.p3, initialNames.p4].join('\u0001');
+  const eKey = [initialEmojis.p1, initialEmojis.p2, initialEmojis.p3, initialEmojis.p4].join('\u0001');
+  // Only until the user edits a field themselves — never clobber what they're typing.
+  const touchedN = useRef(false), touchedE = useRef(false);
+  useEffect(() => { if (!touchedN.current) { setP1(initialNames.p1); setP2(initialNames.p2); setP3(initialNames.p3); setP4(initialNames.p4); } }, [nKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!touchedE.current) setEmojis([initialEmojis.p1, initialEmojis.p2, initialEmojis.p3, initialEmojis.p4]); }, [eKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [mplayers, setMplayers] = useState(3);
   const [kb, setKb] = useState(0); // keyboard height — lift the name fields above it
   const [nameFocus, setNameFocus] = useState(false); // A5X gen-1 reports kb height 0 → use a fixed fallback lift when a name field is focused
@@ -1192,17 +1250,23 @@ function Home({onPlay, onRecords, initialNames, onNames, initialEmojis, onEmojis
     return () => { show.remove(); hide.remove(); };
   }, []);
   const order: Diff[] = ['easy', 'medium', 'hard'];
-  const nameStates: Array<[string, (v: string) => void]> = [[p1, setP1], [p2, setP2], [p3, setP3], [p4, setP4]];
+  const nameStates: Array<[string, (v: string) => void]> = ([[p1, setP1], [p2, setP2], [p3, setP3], [p4, setP4]] as Array<[string, (v: string) => void]>)
+    .map(([v, set]) => [v, (t: string) => { touchedN.current = true; set(t); }] as [string, (v: string) => void]);
 
   const collect = (): Names => ({p1: p1.trim() || 'Player 1', p2: p2.trim() || 'Player 2', p3: p3.trim() || 'Player 3', p4: p4.trim() || 'Player 4'});
   const collectEmojis = (): Names => ({p1: emojis[0] || '', p2: emojis[1] || '', p3: emojis[2] || '', p4: emojis[3] || ''});
-  const pickEmoji = (i: number, e: string) => { const ne = emojis.slice(); ne[i] = ne[i] === e ? '' : e; setEmojis(ne); onEmojis({p1: ne[0] || '', p2: ne[1] || '', p3: ne[2] || '', p4: ne[3] || ''}); };
+  const pickEmoji = (i: number, e: string) => { touchedE.current = true; const ne = emojis.slice(); ne[i] = ne[i] === e ? '' : e; setEmojis(ne); onEmojis({p1: ne[0] || '', p2: ne[1] || '', p3: ne[2] || '', p4: ne[3] || ''}); };
   const goTab = (t: 'solo' | 'multi') => { if (t === tab) return; setTab(t); setSel(t === 'solo' ? {game: 'sudoku', mode: 'ai'} : {game: 'ttt', mode: '2p'}); };
+  const [generating, setGenerating] = useState(false);
   const start = () => {
+    if (generating) return;
     const names = collect(); const em = collectEmojis();
     onNames(names); onEmojis(em); // remember names + emojis across games + sessions
     const count = sel.mode === 'multi' ? mplayers : sel.mode === '2p' ? 2 : 1;
-    onPlay(sel.game, diff, sel.mode, names, em, count);
+    if (sel.game !== 'sudoku') { onPlay(sel.game, diff, sel.mode, names, em, count); return; }
+    // the grid is built while the game mounts: show the wait note first, give e-ink time to paint it
+    setGenerating(true);
+    setTimeout(() => onPlay(sel.game, diff, sel.mode, names, em, count), GEN_PAINT_MS);
   };
   const EmojiRow = ({i}: {i: number}) => (
     <View style={s.emojiRow}>
@@ -1274,11 +1338,20 @@ function Home({onPlay, onRecords, initialNames, onNames, initialEmojis, onEmojis
           <>
             <Text style={s.sectionLabel}>Difficulty · {GAME_META[sel.game].label}</Text>
             <View style={s.diffRow}>
-              {order.map(d => (
+              {order.map(d => (sel.game === 'sudoku' && d === 'hard' ? (
+                // Sudoku: the Hard slot splits into Hard · Expert · Extreme (same row width, no extra line)
+                <View key={d} style={s.diffSplit}>
+                  {(['hard', 'expert', 'extreme'] as SDiff[]).map((sd, k) => (
+                    <Pressable key={sd} onPress={() => setDiff(sd)} style={[s.diffSub, k > 0 && s.diffSubSep, diff === sd && s.solidBtn]}>
+                      <Text style={[s.diffSubText, diff === sd && s.solidText]} numberOfLines={1}>{DIFFICULTIES[sd].label}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : (
                 <Pressable key={d} onPress={() => setDiff(d)} style={[s.diffBtn, diff === d && s.solidBtn]}>
                   <Text style={[s.diffText, diff === d && s.solidText]}>{DIFFICULTIES[d].label}</Text>
                 </Pressable>
-              ))}
+              )))}
             </View>
             <Text style={s.diffHint}>{DIFF_HINT[sel.game]}</Text>
           </>
@@ -1322,7 +1395,7 @@ function Home({onPlay, onRecords, initialNames, onNames, initialEmojis, onEmojis
         ) : null}
 
         <Pressable style={s.playBtn} onPress={start}>
-          <Text style={s.playText}>Play {GAME_META[sel.game].label} ▸</Text>
+          <Text style={s.playText}>{generating ? GEN_WAIT : `Play ${GAME_META[sel.game].label} ▸`}</Text>
         </Pressable>
       </View>
 
@@ -1392,20 +1465,15 @@ function TicTacToe({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}:
     if (timer.current) clearTimeout(timer.current);
     const d = sv.data || {};
     if (!Array.isArray(d.board) || d.board.length !== 9) return;
-    setBoard(d.board.slice()); setTurn(d.turn === 'X' ? 'X' : 'O'); setScore(d.score || {you: 0, sn: 0, draw: 0});
+    // O always opens, so whose move it is follows from the counts (works across 2P ↔ vs-SuperFun saves).
+    const nb = d.board.slice(); const xToMove = nb.filter((v: string) => v === 'O').length > nb.filter((v: string) => v === 'X').length;
+    setBoard(nb); setTurn(twoP && xToMove ? 'X' : 'O'); setScore(d.score || {you: 0, sn: 0, draw: 0});
     setBusy(false); setEnd(null); setShowSaved(false);
+    if (!twoP && xToMove && !TTT.winner(nb)) aiReply(nb);
   };
   useResume(() => resumeSave('ttt', diff, !over && !busy && board.some(Boolean) && (twoP || turn === 'O'), twoP ? `${p1} vs ${p2}` : `vs SuperFun (${DIFFICULTIES[diff].label})`, {board, turn, score}));
-  const saveNow = () => onSave({game: 'ttt', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: twoP ? `${p1} vs ${p2}` : `vs SuperFun (${DIFFICULTIES[diff].label})`, data: {board, turn, score}});
-  const play = (i: number) => {
-    if (busy || over || board[i]) return;
-    const cur = twoP ? turn : 'O';
-    const nb = board.slice();
-    nb[i] = cur;
-    setBoard(nb);
-    const w1 = TTT.winner(nb);
-    if (w1) { finish(w1.player as 'O' | 'X' | 'draw'); return; }
-    if (twoP) { setTurn(cur === 'O' ? 'X' : 'O'); return; }
+  const saveNow = () => { if (busy) { saveBlocked(); return; } onSave({game: 'ttt', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: twoP ? `${p1} vs ${p2}` : `vs SuperFun (${DIFFICULTIES[diff].label})`, data: {board, turn, score}}); };
+  const aiReply = (nb: string[]) => {
     setBusy(true);
     timer.current = setTimeout(() => {
       const m = TTT.aiMove(nb.slice(), diff);
@@ -1417,6 +1485,17 @@ function TicTacToe({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}:
       if (w2) finish(w2.player as 'X' | 'draw');
     }, 400); // brief pause before SuperFun plays its X
   };
+  const play = (i: number) => {
+    if (busy || over || board[i]) return;
+    const cur = twoP ? turn : 'O';
+    const nb = board.slice();
+    nb[i] = cur;
+    setBoard(nb);
+    const w1 = TTT.winner(nb);
+    if (w1) { finish(w1.player as 'O' | 'X' | 'draw'); return; }
+    if (twoP) { setTurn(cur === 'O' ? 'X' : 'O'); return; }
+    aiReply(nb);
+  };
 
   const status = twoP
     ? (turn === 'O' ? `${e1}${p1}'s turn (O)` : `${e2}${p2}'s turn (X)`)
@@ -1424,7 +1503,7 @@ function TicTacToe({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}:
 
   return (
     <View style={s.container}>
-      <GameHeader title="Tic-Tac-Toe" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newMatch} />
+      <GameHeader title="Tic-Tac-Toe" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newMatch} />
 
       <Text style={s.tttLegend}>{twoP ? <Text>{e1}{p1} = <Text style={s.bold}>O</Text> · {e2}{p2} = <Text style={s.bold}>X</Text></Text> : <Text>You are <Text style={s.bold}>O</Text> · SuperFun is <Text style={s.bold}>X</Text> · {DIFFICULTIES[diff].label}</Text>}</Text>
 
@@ -1474,10 +1553,11 @@ function TicTacToe({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}:
 
 /* ------------------------------------------------------------- Sudoku */
 
-function SudokuGame({diff, onMenu, saves, onSave, onDelete, st}: {
-  diff: Diff; onMenu: () => void; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void; st: any;
+function SudokuGame({diff: startDiff, onMenu, saves, onSave, onDelete, st}: {
+  diff: SDiff; onMenu: () => void; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void; st: any;
 }): React.JSX.Element {
-  const [puzzle, setPuzzle] = useState<{puzzle: Int8Array; solution: Int8Array}>(() => generate(diff));
+  const [diff, setDiff] = useState<SDiff>(startDiff); // follows a loaded save's difficulty
+  const [puzzle, setPuzzle] = useState<{puzzle: Int8Array; solution: Int8Array}>(() => genSudoku(startDiff));
   const givens = puzzle.puzzle;
   const solution = puzzle.solution;
 
@@ -1499,8 +1579,16 @@ function SudokuGame({diff, onMenu, saves, onSave, onDelete, st}: {
   const clearTransient = () => { if (wrong.size) setWrong(new Set()); if (info) setInfo(null); };
   const pushUndo = (i: number) => setUndo(u => [...u, {i, v: val[i], n: notes[i]}].slice(-120));
 
+  const genBusy = useRef(false);
   const newPuzzle = () => {
-    const p = generate(diff);
+    if (genBusy.current) return;
+    genBusy.current = true;
+    setInfo(GEN_WAIT);
+    setTimeout(() => { genBusy.current = false; buildPuzzle(); }, GEN_PAINT_MS);
+  };
+  const buildPuzzle = () => {
+    const p = genSudoku(startDiff);
+    setDiff(startDiff);
     setPuzzle(p);
     setVal(Int8Array.from(p.puzzle));
     setNotes(new Uint16Array(81));
@@ -1515,6 +1603,9 @@ function SudokuGame({diff, onMenu, saves, onSave, onDelete, st}: {
     setVal(Int8Array.from(d.val));
     setNotes(Uint16Array.from(d.notes));
     setLocked(new Set<number>(d.locked)); setWrong(new Set()); setSel(-1); setUndo([]);
+    setDiff(saveSDiff(sv, startDiff));
+    setHints(typeof d.hints === 'number' ? d.hints : 0);
+    recorded.current = Array.isArray(d.val) && Array.isArray(d.solution) && d.val.every((v: number, k: number) => v === d.solution[k]); // already solved → nothing new to record
     setInfo('Loaded a saved grid');
     setShowSaved(false);
   };
@@ -1529,16 +1620,16 @@ function SudokuGame({diff, onMenu, saves, onSave, onDelete, st}: {
       label: `${DIFFICULTIES[diff].label} · ${filled} filled`,
       data: {
         givens: Array.from(givens), solution: Array.from(solution),
-        val: Array.from(val), notes: Array.from(notes), locked: Array.from(locked),
+        val: Array.from(val), notes: Array.from(notes), locked: Array.from(locked), hints,
       },
     });
-    setInfo(existed ? `Updated grid #${key}` : saves.length >= 10 ? `Saved #${key} (oldest dropped)` : `Saved grid #${key}`);
+    setInfo(existed ? `Updated grid #${key}` : `Saved grid #${key}`);
   };
   useResume(() => {
     let filled = 0, solved = true;
     for (let i = 0; i < 81; i++) { if (val[i] !== 0 && givens[i] === 0) filled++; if (val[i] !== solution[i]) solved = false; }
     return resumeSave('sudoku', diff, filled > 0 && !solved, `${DIFFICULTIES[diff].label} · ${filled} filled`,
-      {givens: Array.from(givens), solution: Array.from(solution), val: Array.from(val), notes: Array.from(notes), locked: Array.from(locked)});
+      {givens: Array.from(givens), solution: Array.from(solution), val: Array.from(val), notes: Array.from(notes), locked: Array.from(locked), hints});
   });
 
   const setAnswer = (d: number) => {
@@ -1579,6 +1670,26 @@ function SudokuGame({diff, onMenu, saves, onSave, onDelete, st}: {
     setWrong(new Set()); setSel(-1); setInfo('Revealed one cell'); setHints(h => h + 1);
   };
 
+  // Restart this board: wipe every answer + note back to the starting clues (two taps, so a slip can't
+  // erase an hour of work). Hints already used stay counted — the record stays honest.
+  const RESTART_ASK = 'Tap “Confirm?” to clear all your answers on this board';
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const restartTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (restartTimer.current) clearTimeout(restartTimer.current); }, []);
+  const restartBoard = () => {
+    if (restartTimer.current) clearTimeout(restartTimer.current);
+    if (!confirmRestart) {
+      setConfirmRestart(true); setInfo(RESTART_ASK);
+      restartTimer.current = setTimeout(() => setConfirmRestart(false), 4000); // disarm on its own
+      return;
+    }
+    setConfirmRestart(false);
+    setVal(Int8Array.from(givens)); setNotes(new Uint16Array(81)); setLocked(new Set());
+    setWrong(new Set()); setSel(-1); setUndo([]); setInfo('Board restarted');
+  };
+  // Anything else happening (tap, save, load, check…) replaces the message → disarm.
+  useEffect(() => { if (confirmRestart && info !== RESTART_ASK) setConfirmRestart(false); }, [info]); // eslint-disable-line react-hooks/exhaustive-deps
+
   let solved = true;
   for (let i = 0; i < 81; i++) if (val[i] !== solution[i]) { solved = false; break; }
   useEffect(() => { if (solved && !recorded.current) { recorded.current = true; st.record('sudoku', diff, hints); onDelete(RESUME_KEY); } }, [solved]);
@@ -1590,7 +1701,8 @@ function SudokuGame({diff, onMenu, saves, onSave, onDelete, st}: {
 
   return (
     <View style={s.container}>
-      <GameHeader title={`Sudoku · ${DIFFICULTIES[diff].label}`} onMenu={onMenu} onUndo={doUndo} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newPuzzle} />
+      <GameHeader title={`Sudoku · ${DIFFICULTIES[diff].label}`} onMenu={onMenu} onUndo={doUndo} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)}
+        onRestart={solved ? undefined : restartBoard} restartArmed={confirmRestart} onNew={newPuzzle} newLabel="New board" />
       <Text style={s.tttLegend}>Hints used: {hints}{st.showBest && best != null ? ` · Best (${DIFFICULTIES[diff].label}): ${best === 0 ? 'no hints!' : best}` : ''}</Text>
 
       <View style={s.msgZone}>
@@ -1710,21 +1822,15 @@ function ConnectFour({diff, mode, names, emojis, onMenu, saves, onSave, onDelete
     if (timer.current) clearTimeout(timer.current);
     const d = sv.data || {};
     if (!Array.isArray(d.board) || d.board.length !== 42) return;
-    setBoard(d.board.slice()); setTurn(d.turn === 'X' ? 'X' : 'O'); setScore(d.score || {you: 0, sn: 0, draw: 0});
+    // O always opens, so whose move it is follows from the counts (works across 2P ↔ vs-SuperFun saves).
+    const nb = d.board.slice(); const xToMove = nb.filter((v: string) => v === 'O').length > nb.filter((v: string) => v === 'X').length;
+    setBoard(nb); setTurn(twoP && xToMove ? 'X' : 'O'); setScore(d.score || {you: 0, sn: 0, draw: 0});
     setBusy(false); setEnd(null); setShowSaved(false);
+    if (!twoP && xToMove && !C4.winner(nb)) aiReply(nb);
   };
   useResume(() => resumeSave('c4', diff, !over && !busy && board.some(Boolean) && (twoP || turn === 'O'), twoP ? `${p1} vs ${p2}` : `vs SuperFun (${DIFFICULTIES[diff].label})`, {board, turn, score}));
-  const saveNow = () => onSave({game: 'c4', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: twoP ? `${p1} vs ${p2}` : `vs SuperFun (${DIFFICULTIES[diff].label})`, data: {board, turn, score}});
-  const dropCol = (col: number) => {
-    if (busy || over) return;
-    const cur = twoP ? turn : 'O';
-    const res = C4.drop(board, col, cur);
-    if (!res) return;
-    const nb = res.board;
-    setBoard(nb);
-    const w1 = C4.winner(nb);
-    if (w1) { finish(w1.player); return; }
-    if (twoP) { setTurn(cur === 'O' ? 'X' : 'O'); return; }
+  const saveNow = () => { if (busy) { saveBlocked(); return; } onSave({game: 'c4', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: twoP ? `${p1} vs ${p2}` : `vs SuperFun (${DIFFICULTIES[diff].label})`, data: {board, turn, score}}); };
+  const aiReply = (nb: string[]) => {
     setBusy(true);
     timer.current = setTimeout(() => {
       const ac = C4.aiMove(nb.slice(), diff);
@@ -1736,10 +1842,22 @@ function ConnectFour({diff, mode, names, emojis, onMenu, saves, onSave, onDelete
       if (w2) finish(w2.player);
     }, 400);
   };
+  const dropCol = (col: number) => {
+    if (busy || over) return;
+    const cur = twoP ? turn : 'O';
+    const res = C4.drop(board, col, cur);
+    if (!res) return;
+    const nb = res.board;
+    setBoard(nb);
+    const w1 = C4.winner(nb);
+    if (w1) { finish(w1.player); return; }
+    if (twoP) { setTurn(cur === 'O' ? 'X' : 'O'); return; }
+    aiReply(nb);
+  };
 
   return (
     <View style={s.container}>
-      <GameHeader title="Connect Four" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newMatch} />
+      <GameHeader title="Connect Four" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newMatch} />
       <Text style={s.tttLegend}>{twoP ? <Text>{e1}{p1} = <Text style={s.bold}>O</Text> · {e2}{p2} = <Text style={s.bold}>X</Text></Text> : <Text>You are <Text style={s.bold}>O</Text> · SuperFun is <Text style={s.bold}>X</Text> · {DIFFICULTIES[diff].label}</Text>}</Text>
 
       <View style={s.centerArea}>
@@ -1884,7 +2002,7 @@ function UltimateTTT({diff, mode, names, emojis, onMenu, saves, onSave, onDelete
 
   return (
     <View style={s.container}>
-      <GameHeader title="Ultimate TTT" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newMatch} />
+      <GameHeader title="Ultimate TTT" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newMatch} />
       <Text style={s.tttLegend}>{twoP ? <Text>{e1}{p1} = <Text style={s.bold}>O</Text> · {e2}{p2} = <Text style={s.bold}>X</Text> · win a board to claim it</Text> : <Text>You are <Text style={s.bold}>O</Text> · SuperFun is <Text style={s.bold}>X</Text> · {DIFFICULTIES[diff].label}</Text>}</Text>
 
       <View style={s.centerArea}>
@@ -1949,9 +2067,10 @@ function UltimateTTT({diff, mode, names, emojis, onMenu, saves, onSave, onDelete
 
 /* --------------------------------------------------------- Minesweeper */
 
-function Minesweeper({diff, onMenu, saves, onSave, onDelete, st}: {
+function Minesweeper({diff: startDiff, onMenu, saves, onSave, onDelete, st}: {
   diff: Diff; onMenu: () => void; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void; st: any;
 }): React.JSX.Element {
+  const [diff, setDiff] = useState<Diff>(startDiff); // follows a loaded save's difficulty
   const [dims, setDims] = useState<{rows: number; cols: number; mines: number}>(() => MINE.PRESETS[diff]);
   const R = dims.rows, C = dims.cols, MINES = dims.mines;
   const cell = Math.max(26, gridCell(C, 640));
@@ -1968,7 +2087,8 @@ function Minesweeper({diff, onMenu, saves, onSave, onDelete, st}: {
   const idx = useRef({win: 0, lose: 0});
 
   const newGame = () => {
-    const p = MINE.PRESETS[diff];
+    const p = MINE.PRESETS[startDiff];
+    setDiff(startDiff);
     setDims(p); setBoard(null);
     setRevealed(Array(p.rows * p.cols).fill(false)); setFlags(Array(p.rows * p.cols).fill(false));
     setDead(false); setWon(false); setEnd(null); setInfo(null); setMode('dig');
@@ -1996,6 +2116,7 @@ function Minesweeper({diff, onMenu, saves, onSave, onDelete, st}: {
     const d = sv.data || {};
     if (!Array.isArray(d.mine) || !d.rows || !d.cols || d.mine.length !== d.rows * d.cols) return;
     setDims({rows: d.rows, cols: d.cols, mines: d.mines});
+    setDiff(saveDiff(sv, startDiff));
     setBoard({mine: d.mine, count: Int8Array.from(d.count)});
     setRevealed(d.revealed.slice()); setFlags(d.flags.slice());
     setDead(!!d.dead); setWon(!!d.won); setEnd(null); setInfo('Loaded a saved board'); setShowSaved(false); setMode('dig');
@@ -2040,7 +2161,7 @@ function Minesweeper({diff, onMenu, saves, onSave, onDelete, st}: {
 
   return (
     <View style={s.container}>
-      <GameHeader title={`Minesweeper · ${DIFFICULTIES[diff].label}`} onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title={`Minesweeper · ${DIFFICULTIES[diff].label}`} onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
 
       <View style={s.msgZone}>
         {end ? null : <Text style={s.hintText}>{info || `Mines: ${MINES} · Flags: ${flagCount}`}</Text>}
@@ -2085,9 +2206,10 @@ function Minesweeper({diff, onMenu, saves, onSave, onDelete, st}: {
 
 /* --------------------------------------------------------- Nonogram */
 
-function Nonogram({diff, onMenu, saves, onSave, onDelete, st}: {
+function Nonogram({diff: startDiff, onMenu, saves, onSave, onDelete, st}: {
   diff: Diff; onMenu: () => void; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void; st: any;
 }): React.JSX.Element {
+  const [diff, setDiff] = useState<Diff>(startDiff); // follows a loaded save (its size IS the difficulty)
   const avoidNames = (sz: number) => (st.pictures as string[]).filter(k => k.indexOf(sz + ':') === 0).map(k => k.slice(('' + sz).length + 1));
   const [puz, setPuz] = useState(() => NONO.generate(NONO.SIZES[diff], undefined, avoidNames(NONO.SIZES[diff])));
   const size = puz.size; // follows the current puzzle (so a loaded save can differ)
@@ -2101,7 +2223,8 @@ function Nonogram({diff, onMenu, saves, onSave, onDelete, st}: {
   const [showSaved, setShowSaved] = useState(false);
 
   const newGame = () => {
-    const p = NONO.generate(NONO.SIZES[diff], undefined, avoidNames(NONO.SIZES[diff]));
+    setDiff(startDiff);
+    const p = NONO.generate(NONO.SIZES[startDiff], undefined, avoidNames(NONO.SIZES[startDiff]));
     setPuz(p);
     setFill(Array(p.size * p.size).fill(false));
     setMarks(Array(p.size * p.size).fill(false));
@@ -2123,6 +2246,7 @@ function Nonogram({diff, onMenu, saves, onSave, onDelete, st}: {
     const d = sv.data || {};
     if (!d.size || !Array.isArray(d.fill) || d.fill.length !== d.size * d.size) return;
     setPuz({size: d.size, solution: d.solution, rowClues: d.rowClues, colClues: d.colClues, name: d.name});
+    setDiff(d.size === NONO.SIZES.easy ? 'easy' : d.size === NONO.SIZES.hard ? 'hard' : 'medium');
     setFill(d.fill.slice()); setMarks(d.marks.slice());
     setShown(false); setEnd(null); setInfo('Loaded a saved grid'); setShowSaved(false); setMode('fill');
   };
@@ -2185,7 +2309,7 @@ function Nonogram({diff, onMenu, saves, onSave, onDelete, st}: {
 
   return (
     <View style={s.container}>
-      <GameHeader title={`Nonogram · ${DIFFICULTIES[diff].label}`} onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title={`Nonogram · ${DIFFICULTIES[diff].label}`} onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
 
       <View style={s.msgZone}>
         {end ? null : <Text style={s.hintText}>Match every row &amp; column clue.</Text>}
@@ -2253,11 +2377,12 @@ function Nonogram({diff, onMenu, saves, onSave, onDelete, st}: {
 
 /* --------------------------------------------------------- Word Search */
 
-function WordSearch({diff, onMenu, saves, onSave, onDelete, st}: {
+function WordSearch({diff: startDiff, onMenu, saves, onSave, onDelete, st}: {
   diff: Diff; onMenu: () => void; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void; st: any;
 }): React.JSX.Element {
+  const [diff, setDiff] = useState<Diff>(startDiff); // follows a loaded save's difficulty
   const [lang, setLang] = useState<string>('en');
-  const [puz, setPuz] = useState<any>(() => W.generate(diff, 'en'));
+  const [puz, setPuz] = useState<any>(() => W.generate(startDiff, 'en'));
   const [start, setStart] = useState<number | null>(null);
   const [end, setEnd] = useState<{msg: string} | null>(null);
   const [flash, setFlash] = useState('');
@@ -2276,7 +2401,7 @@ function WordSearch({diff, onMenu, saves, onSave, onDelete, st}: {
   const foundSet = new Set<number>();
   puz.words.forEach((w: any) => { if (w.found) w.cells.forEach((c: number) => foundSet.add(c)); });
 
-  const fresh = (l: string) => { setPuz(W.generate(diff, l)); setStart(null); setEnd(null); setFlash(''); setHintCell(null); setSpot(null); };
+  const fresh = (l: string) => { setDiff(startDiff); setPuz(W.generate(startDiff, l)); setStart(null); setEnd(null); setFlash(''); setHintCell(null); setSpot(null); };
   const pickLang = (l: string) => { if (l === lang) return; setLang(l); fresh(l); };
   const newRound = () => fresh(lang);
 
@@ -2301,6 +2426,7 @@ function WordSearch({diff, onMenu, saves, onSave, onDelete, st}: {
     const d = sv.data || {};
     if (!d.size || !Array.isArray(d.grid) || !Array.isArray(d.words)) return;
     setPuz({size: d.size, tier: d.tier, theme: d.theme, lang: d.lang, grid: d.grid, words: d.words});
+    setDiff(d.tier === 'easy' || d.tier === 'medium' || d.tier === 'hard' ? d.tier : saveDiff(sv, startDiff));
     setLang(d.lang);
     setStart(null); setEnd(null); setFlash('Loaded a saved grid'); setShowSaved(false); setHintCell(null); setSpot(null);
   };
@@ -2357,7 +2483,7 @@ function WordSearch({diff, onMenu, saves, onSave, onDelete, st}: {
 
   return (
     <View style={s.container}>
-      <GameHeader title="Word Search" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newRound} />
+      <GameHeader title="Word Search" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newRound} />
 
       <Text style={s.wsTheme}>{puz.theme} · {W.TIERS[diff].label}</Text>
       <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4, marginBottom: 2}}>
@@ -2432,9 +2558,15 @@ function WordSearch({diff, onMenu, saves, onSave, onDelete, st}: {
 // fills (white text) for 512+ — the mid-greys were unreadable on e-ink.
 const SHADES2048 = ['#FFFFFF', '#F4F4F4', '#E9E9E9', '#DEDEDE', '#D3D3D3', '#C8C8C8', '#BDBDBD', '#AEAEAE', '#3C3C3C', '#2A2A2A', '#181818', '#000000'];
 
-function Game2048({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu: () => void; st: any; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void}): React.JSX.Element {
-  const dsize = diff === 'easy' ? 6 : diff === 'medium' ? 5 : 4; // bigger grid = more room = far easier
-  const dtarget = diff === 'easy' ? 256 : 2048;                  // Easy 256 · Medium 2048 (5×5) · Hard 2048 (classic 4×4)
+function Game2048({diff: startDiff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu: () => void; st: any; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void}): React.JSX.Element {
+  const [diff, setDiff] = useState<Diff>(startDiff); // follows a loaded save's difficulty
+  const newRunId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const runId = useRef<string>(newRunId()); // this game run's id → it owns at most one top-3 slot
+  const runMax = useRef(0);                 // highest tile already reported for this run
+  const dsize0 = startDiff === 'easy' ? 6 : startDiff === 'medium' ? 5 : 4;
+  const dtarget0 = startDiff === 'easy' ? 256 : 2048;
+  const dsize = dsize0;     // bigger grid = more room = far easier (Easy 6×6 · Medium 5×5 · Hard classic 4×4)
+  const dtarget = dtarget0; // Easy 256 · Medium/Hard 2048
   const [size, setSize] = useState(dsize);
   const [target, setTarget] = useState(dtarget);
   const [board, setBoard] = useState<number[]>(() => G2048.newGame(dsize));
@@ -2447,15 +2579,17 @@ function Game2048({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMe
   const [showSaved, setShowSaved] = useState(false);
   const best = st.best('2048', diff);
 
-  const reset = () => { setSize(dsize); setTarget(dtarget); setBoard(G2048.newGame(dsize)); setScore(0); setWon(false); setWonBanner(false); setLastSpawn(-1); setEnd(null); };
+  const reset = () => { setDiff(startDiff); runId.current = newRunId(); runMax.current = 0; setSize(dsize); setTarget(dtarget); setBoard(G2048.newGame(dsize)); setScore(0); setWon(false); setWonBanner(false); setLastSpawn(-1); setEnd(null); };
   const loadSave = (sv: GameSave) => {
     const d = sv.data || {};
     if (!Array.isArray(d.board) || !d.size) return;
     setSize(d.size); setTarget(d.target || 2048); setBoard(d.board.slice()); setScore(d.score || 0); setWon(!!d.won);
+    // Same run as when it was saved (loading it twice = still one slot); older saves start a new run.
+    setDiff(saveDiff(sv, startDiff)); runId.current = typeof d.run === 'string' ? d.run : newRunId(); runMax.current = G2048.maxTile(d.board);
     setWonBanner(false); setLastSpawn(-1); setEnd(null); setShowSaved(false);
   };
-  useResume(() => resumeSave('2048', diff, score > 0 && !end, `top tile ${G2048.maxTile(board)} · score ${score}`, {size, target, board, score, won}));
-  const saveNow = () => onSave({game: '2048', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: `top tile ${G2048.maxTile(board)} · score ${score}`, data: {size, target, board, score, won}});
+  useResume(() => resumeSave('2048', diff, score > 0 && !end, `top tile ${G2048.maxTile(board)} · score ${score}`, {size, target, board, score, won, run: runId.current}));
+  const saveNow = () => onSave({game: '2048', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: `top tile ${G2048.maxTile(board)} · score ${score}`, data: {size, target, board, score, won, run: runId.current}});
 
   const doMove = (dir: 'L' | 'R' | 'U' | 'D') => {
     if (end || wonBanner) return;
@@ -2467,8 +2601,13 @@ function Game2048({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMe
     const fs = score + r.gained;
     setScore(fs);
     const nm = G2048.maxTile(r.board);
-    if (best == null || nm > best) st.record('2048', diff, nm); // record = highest tile ever reached
-    if (!won && G2048.hasWon(r.board, target)) { setWon(true); setWonBanner(true); return; }
+    // record = highest tile of each game: improve this run's own slot rather than stacking 64·128·256 from one run
+    if (nm >= 8 && nm > runMax.current) { st.recordRun('2048', diff, runId.current, nm); runMax.current = nm; }
+    if (!won && G2048.hasWon(r.board, target)) {
+      setWon(true);
+      if (!G2048.canMove(r.board, size)) { onDelete(RESUME_KEY); setEnd({msg: `You reached ${target} — and the board is full! Top tile ${nm}, score ${fs} 🎉`}); return; }
+      setWonBanner(true); return;
+    }
     if (!G2048.canMove(r.board, size)) {
       onDelete(RESUME_KEY); // game over — drop the stale resume
       setEnd({msg: `No moves left — top tile ${nm}, score ${fs} 😅`});
@@ -2494,7 +2633,7 @@ function Game2048({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMe
 
   return (
     <View style={s.container}>
-      <GameHeader title="2048" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
+      <GameHeader title="2048" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
       <Text style={s.tttLegend}>Goal: make a <Text style={s.bold}>{target}</Text> tile · merge equal tiles (2+2→4)</Text>
 
       <View style={s.centerArea}>
@@ -2568,8 +2707,9 @@ const TAQ_TIPS = [
   'Keep the blank close to the tile you are placing so you can steer that tile.',
   'Reduce it down to a 2×2 block in a corner — those last tiles just cycle around.',
 ];
-function Taquin({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu: () => void; st: any; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void}): React.JSX.Element {
-  const dsize = diff === 'easy' ? 3 : diff === 'hard' ? 5 : 4;
+function Taquin({diff: startDiff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu: () => void; st: any; saves: GameSave[]; onSave: (s: GameSave) => void; onDelete: (key: string) => void}): React.JSX.Element {
+  const [diff, setDiff] = useState<Diff>(startDiff); // follows a loaded save's difficulty
+  const dsize = startDiff === 'easy' ? 3 : startDiff === 'hard' ? 5 : 4;
   const pRes = (n: number) => (n === 3 ? 9 : n === 5 ? 10 : 8); // picture res = whole multiple of size → even tiles, no crop/stretch
   const [size, setSize] = useState(dsize);
   const imageP = pRes(size);
@@ -2606,7 +2746,7 @@ function Taquin({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu
   const solved = isDone(board);
   const best = st.best('taquin', diff);
 
-  const reset = () => { setSize(dsize); setBoard(TAQUIN.newGame(dsize)); setMoves(0); setHintPos(null); setFlash(''); setPicRows(resamplePic(TAQ_PICS[Math.floor(Math.random() * TAQ_PICS.length)].rows, pRes(dsize))); };
+  const reset = () => { setDiff(startDiff); setSize(dsize); setBoard(TAQUIN.newGame(dsize)); setMoves(0); setHintPos(null); setFlash(''); setPicRows(resamplePic(TAQ_PICS[Math.floor(Math.random() * TAQ_PICS.length)].rows, pRes(dsize))); };
   const hint = () => {
     if (solved) return;
     const cap = size <= 3 ? 45000 : 2500, w = size <= 3 ? 2 : 3;
@@ -2616,10 +2756,11 @@ function Taquin({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu
   };
   const loadSave = (sv: GameSave) => {
     const d = sv.data || {};
-    if (!Array.isArray(d.board) || !d.size) return;
-    setSize(d.size); setBoard(d.board.slice()); setMoves(d.moves || 0);
+    if (!Array.isArray(d.board) || !d.size || d.board.length !== d.size * d.size) return;
+    setSize(d.size); setBoard(d.board.slice()); setMoves(d.moves || 0); setHintPos(null); setFlash('');
+    setDiff(d.size === 3 ? 'easy' : d.size === 5 ? 'hard' : 'medium'); // size IS the difficulty here
     if (d.imgMode) setImgMode(d.imgMode);
-    if (Array.isArray(d.picRows)) setPicRows(d.picRows.slice());
+    setPicRows(Array.isArray(d.picRows) && d.picRows.length === pRes(d.size) ? d.picRows.slice() : resamplePic(TAQ_PICS[Math.floor(Math.random() * TAQ_PICS.length)].rows, pRes(d.size)));
     setShowSaved(false);
   };
   useResume(() => resumeSave('taquin', diff, moves > 0 && !solved, `${size}×${size} · ${moves} moves`, {size, board, moves, imgMode, picRows}));
@@ -2652,7 +2793,7 @@ function Taquin({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; onMenu
 
   return (
     <View style={s.container}>
-      <GameHeader title="15-Puzzle" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
+      <GameHeader title="15-Puzzle" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
 
       <View style={s.taqControls}>
         <Text style={s.memCardsLbl}>Tiles</Text>
@@ -2783,7 +2924,7 @@ function Mastermind({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; on
 
   return (
     <View style={s.container}>
-      <GameHeader title="Mastermind" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
+      <GameHeader title="Mastermind" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
       <Text style={s.tttLegend}>{cfg.pegs} pegs · {cfg.symbols} numbers · {end ? (end.win ? 'solved' : 'revealed below') : `${triesLeft} of ${cfg.guesses} tries left`}{st.showBest && best != null ? ` · best ${best}` : ''} · ● right spot · ○ right number{easy ? ' · – absent' : ''}</Text>
 
       <View style={{flex: 1, position: 'relative'}}>
@@ -2912,7 +3053,7 @@ function PegSolitaire({diff, onMenu, st, saves, onSave, onDelete}: {diff: Diff; 
 
   return (
     <View style={s.container}>
-      <GameHeader title="Peg Solitaire" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
+      <GameHeader title="Peg Solitaire" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
       <Text style={s.tttLegend}>{spec.name} · clear down to a single peg</Text>
 
       <View style={s.centerArea}>
@@ -3039,7 +3180,7 @@ function Memory({diff, onMenu, st, names, emojis, players: propPlayers, saves, o
 
   return (
     <View style={s.container}>
-      <GameHeader title="Memory" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
+      <GameHeader title="Memory" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={reset} />
 
       <View style={s.memCardsRow}>
         {players > 1 ? <Text style={[s.tttLegend, {flex: 1}]} numberOfLines={1}>{Array.from({length: players}).map((_, i) => `${tokenFor(i + 1)} ${nameFor(i)}`).join(' · ')}</Text> : <View style={{flex: 1}} />}
@@ -3182,7 +3323,7 @@ function Chess({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}: {di
 
   return (
     <View style={s.container}>
-      <GameHeader title="Chess" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Chess" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
       <Text style={s.tttLegend}>{twoP ? `${p1} = white ♙ · ${p2} = black ♟` : `You are white ♙ · SuperFun black ♟ · ${DIFFICULTIES[diff].label}`}</Text>
 
       <View style={s.centerArea}>
@@ -3282,7 +3423,7 @@ function Reversi({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}: {
 
   return (
     <View style={s.container}>
-      <GameHeader title="Reversi" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Reversi" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
       <Text style={s.tttLegend}>{nameFor(1)} = <Text style={s.bold}>●</Text> {c.p1} · {nameFor(2)} = <Text style={s.bold}>○</Text> {c.p2}</Text>
 
       <View style={s.centerArea}>
@@ -3385,7 +3526,7 @@ function Checkers({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}: 
 
   return (
     <View style={s.container}>
-      <GameHeader title="Checkers" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Checkers" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
       <Text style={s.tttLegend}>{nameFor(1)} = <Text style={s.bold}>●</Text> · {nameFor(2)} = <Text style={s.bold}>○</Text> · captures are forced</Text>
 
       <View style={s.centerArea}>
@@ -3493,7 +3634,7 @@ function Dames({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}: {di
 
   return (
     <View style={s.container}>
-      <GameHeader title="Dames" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Dames" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
       <Text style={s.tttLegend}>{nameFor(1)} = <Text style={s.bold}>●</Text> · {nameFor(2)} = <Text style={s.bold}>○</Text> · take the most captures</Text>
 
       <View style={s.centerArea}>
@@ -3584,10 +3725,16 @@ function DotsBoxes({diff, mode, names, emojis, onMenu, players: propPlayers, sav
     if (timer.current) clearTimeout(timer.current);
     const d = sv.data || {};
     if (!d.st || d.R !== R || d.C !== C) return;
-    setSt(DOTS.clone(d.st)); setTurn(d.turn || 1); setBusy(false); setEnd(null); setShowSaved(false);
+    // A 3-4 player board can't be played by 2 (and vice versa). Older saves lack `players`: infer a floor from box owners.
+    const savedPlayers = d.players || Math.max(2, ...((d.st.owner || []) as number[]));
+    if (d.players ? d.players !== players : savedPlayers > players) return;
+    const t = d.turn >= 1 && d.turn <= players ? d.turn : 1;
+    const ns = DOTS.clone(d.st);
+    setSt(ns); setTurn(t); setBusy(false); setEnd(null); setShowSaved(false);
+    if (isAI && t === 2) scheduleAI(ns); // saved while SuperFun was to move → let it move
   };
-  useResume(() => { const fresh = JSON.stringify(st) === JSON.stringify(DOTS.initState(R, C)); return resumeSave('dots', diff, !end && !busy && !fresh && (!isAI || turn === 1), isAI ? `vs SuperFun (${DIFFICULTIES[diff].label})` : `${players} players`, {st, turn, R, C}); });
-  const saveNow = () => onSave({game: 'dots', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: isAI ? `vs SuperFun (${DIFFICULTIES[diff].label})` : `${players} players`, data: {st, turn, R, C}});
+  useResume(() => { const fresh = JSON.stringify(st) === JSON.stringify(DOTS.initState(R, C)); return resumeSave('dots', diff, !end && !busy && !fresh && (!isAI || turn === 1), isAI ? `vs SuperFun (${DIFFICULTIES[diff].label})` : `${players} players`, {st, turn, R, C, players}); });
+  const saveNow = () => { if (busy) { saveBlocked(); return; } onSave({game: 'dots', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: isAI ? `vs SuperFun (${DIFFICULTIES[diff].label})` : `${players} players`, data: {st, turn, R, C, players}}); };
   const play = (kind: string, i: number, by: number, base: any = st) => {
     const ns = DOTS.clone(base);
     const done = DOTS.applyEdge(ns, kind, i, by);
@@ -3613,7 +3760,7 @@ function DotsBoxes({diff, mode, names, emojis, onMenu, players: propPlayers, sav
 
   return (
     <View style={s.container}>
-      <GameHeader title="Dots & Boxes" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Dots & Boxes" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
 
       <Text style={s.tttLegend}>{multi ? Array.from({length: players}).map((_, i) => `${nameFor(i + 1)} (${boxMark(i + 1)})`).join(' · ') : `${nameFor(1)} (${boxMark(1)}) vs ${nameFor(2)} (${boxMark(2)})`} · close a box to go again</Text>
 
@@ -3768,7 +3915,7 @@ function Pig({onMenu, names, emojis, players: propPlayers, saves, onSave, onDele
 
   return (
     <View style={s.container}>
-      <GameHeader title="Pig" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Pig" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
 
       <Text style={s.tttLegend}>{Array.from({length: players}).map((_, i) => `${tokenFor(i + 1)} ${nameFor(i)}`).join(' · ')} · first to 100</Text>
 
@@ -3887,7 +4034,7 @@ function Snakes({onMenu, names, emojis, players: propPlayers, saves, onSave, onD
 
   return (
     <View style={s.container}>
-      <GameHeader title="Snakes & Ladders" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Snakes & Ladders" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
 
       <Text style={s.tttLegend}>{Array.from({length: players}).map((_, i) => `${tokenFor(i + 1)} ${nameFor(i)}`).join(' · ')} · race to 100</Text>
 
@@ -4004,7 +4151,7 @@ function Records({stats, onMenu, onToggle, onReset}: {stats: any; onMenu: () => 
 
         <Text style={s.sectionLabel}>Personal bests (top 3)</Text>
         {BEST_GAMES.map(g => {
-          const rows = order.map(d => ({d, arr: STATS.topOf(stats, g, d)})).filter(x => x.arr.length);
+          const rows = (g === 'sudoku' ? SUDOKU_ORDER : order).map(d => ({d, arr: STATS.topOf(stats, g, d)})).filter(x => x.arr.length);
           const plays = c['plays_' + g] || 0;
           return (
             <View key={g} style={s.recCard}>
@@ -4110,8 +4257,11 @@ function Battleship({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
 
-  const serBoard = (b: any) => ({size: b.size, ship: Array.from(b.ship), ships: b.ships});
-  const deBoard = (d: any) => ({size: d.size, ship: Int8Array.from(d.ship), ships: d.ships});
+  // Deep-copy ships both ways: SHIP.fire mutates ships[i].hits, which would otherwise
+  // leak later hits into a stored save (and a reloaded save back into the live game).
+  const cpShips = (ships: any[]) => (ships || []).map((x: any) => ({...x, cells: x.cells.slice()}));
+  const serBoard = (b: any) => ({size: b.size, ship: Array.from(b.ship), ships: cpShips(b.ships)});
+  const deBoard = (d: any) => ({size: d.size, ship: Int8Array.from(d.ship), ships: cpShips(d.ships)});
   const loadSave = (sv: GameSave) => {
     if (timer.current) clearTimeout(timer.current);
     const d = sv.data || {};
@@ -4126,8 +4276,8 @@ function Battleship({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}
     setSunkMask(Array.isArray(d.sunkMask) ? d.sunkMask.slice() : new Array(SHIP.FLEET.length).fill(false));
     setEnd(null); setShowSaved(false); setPhase('battle'); // a loaded game is already past placement
   };
-  useResume(() => resumeSave('battle', diff, !end && !busy && (verbal ? (incoming.some(v => v) || shots.some(v => v)) : (turn === 'you' && youFired.some(v => v))), verbal ? '2-player (paper)' : `vs SuperFun (${DIFFICULTIES[diff].label})`, {verbal, enemy: serBoard(enemy), my: serBoard(my), youFired, aiFired, aiHitsOpen: aiHitsOpen.current, turn, incoming, shots, sunkMask}));
-  const saveNow = () => { if (placing) return; onSave({game: 'battle', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: verbal ? '2-player (paper)' : `vs SuperFun (${DIFFICULTIES[diff].label})`, data: {verbal, enemy: serBoard(enemy), my: serBoard(my), youFired, aiFired, aiHitsOpen: aiHitsOpen.current, turn, incoming, shots, sunkMask}}); };
+  useResume(() => resumeSave('battle', diff, !end && !busy && (verbal ? (incoming.some(v => v) || shots.some(v => v)) : (turn === 'you' && youFired.some(v => v))), verbal ? '2-player (paper)' : `vs SuperFun (${DIFFICULTIES[diff].label})`, {verbal, enemy: serBoard(enemy), my: serBoard(my), youFired, aiFired, aiHitsOpen: aiHitsOpen.current.slice(), turn, incoming, shots, sunkMask}));
+  const saveNow = () => { if (placing) return; if (busy || turn !== 'you') { saveBlocked(); return; } onSave({game: 'battle', key: String(Date.now()).slice(-6), ts: Date.now(), diff, label: verbal ? '2-player (paper)' : `vs SuperFun (${DIFFICULTIES[diff].label})`, data: {verbal, enemy: serBoard(enemy), my: serBoard(my), youFired, aiFired, aiHitsOpen: aiHitsOpen.current.slice(), turn, incoming, shots, sunkMask}}); };
 
   const newGame = () => {
     if (timer.current) clearTimeout(timer.current);
@@ -4261,7 +4411,7 @@ function Battleship({diff, mode, names, emojis, onMenu, saves, onSave, onDelete}
 
   return (
     <View style={s.container}>
-      <GameHeader title="Battleship" onMenu={onMenu} onSave={saveNow} savedCount={saves.length} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
+      <GameHeader title="Battleship" onMenu={onMenu} onSave={saveNow} savedCount={manualCount(saves)} onShowSaved={() => setShowSaved(true)} onRules={() => setRules(true)} onNew={newGame} />
 
       <View style={{flex: 1, position: 'relative'}}>
         <ScrollView contentContainerStyle={{alignItems: 'center', paddingVertical: 6, paddingBottom: 14}}>
@@ -4340,6 +4490,7 @@ const s = StyleSheet.create({
   gTileBlurb: {fontSize: 11.5, fontWeight: '600', color: MUTE, marginTop: 1},
   homeBottom: {borderTopWidth: 1, borderColor: '#E6E6E6', paddingTop: 6},
   gameTitle: {fontSize: 18, fontWeight: '700', color: INK, flexShrink: 1},
+  headerBtns: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', rowGap: 5, flexShrink: 1, marginLeft: 6},
   iconBtn: {borderWidth: 2, borderColor: INK, borderRadius: 8, paddingVertical: 9, paddingHorizontal: 11, marginLeft: 5},
   iconText: {fontSize: 15, fontWeight: '700', color: INK},
   bold: {fontWeight: '800'},
@@ -4353,6 +4504,10 @@ const s = StyleSheet.create({
   diffRow: {flexDirection: 'row', gap: 10},
   diffBtn: {flex: 1, borderWidth: 2, borderColor: INK, borderRadius: 8, paddingVertical: 16, alignItems: 'center'},
   diffText: {fontSize: 15, fontWeight: '700', color: INK},
+  diffSplit: {flex: 1, flexDirection: 'row', borderWidth: 2, borderColor: INK, borderRadius: 8, overflow: 'hidden'},
+  diffSub: {flex: 1, paddingVertical: 16, alignItems: 'center', justifyContent: 'center'},
+  diffSubSep: {borderLeftWidth: 2, borderLeftColor: INK},
+  diffSubText: {fontSize: 13, fontWeight: '700', color: INK},
   diffHint: {fontSize: 12, color: MUTE, marginTop: 8},
   nameRow: {flexDirection: 'row', gap: 10},
   nameField: {flex: 1},

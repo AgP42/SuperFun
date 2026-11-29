@@ -1,6 +1,6 @@
 {
   "name": "superfun",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "SuperFun — little games for your Supernote (Sudoku, Tic-Tac-Toe…)",
   "private": true,
   "scripts": {
