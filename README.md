@@ -46,8 +46,8 @@ everything is generated and played right on the device.
 
 | Game | What it does |
 |------|--------------|
-| **Sudoku** | Unique‑solution grids generated on device. Two‑list input (Answer / Notes), handwritten entries, Check &amp; Give‑a‑hint. |
-| **Nonogram** (Picross) | Reveal the picture from row/column clues. Fill / Mark modes, Check, Hint and Solution. |
+| **Sudoku** | Unique‑solution grids, **5 levels**: Easy · Medium · Hard · Expert · Extreme — graded by the technique they need, up to the hardest Sudokus known. Two‑list input (Answer / Notes), handwritten entries, Check, Give‑a‑hint, Restart board. |
+| **Nonogram** (Picross) | Reveal one of **103 pictures** from row/column clues. Fill / Mark modes, Check, Hint and Solution. |
 | **Minesweeper** | Classic sweep with a guaranteed‑safe first tap. Dig / Flag modes, three sizes. |
 | **Word Search** | Find hidden words — **68 themes** across **5 languages** (EN · DE · FR · ES · IT). Show/Hide the word list for a harder round. |
 | **2048** | Slide &amp; merge to the goal tile. Three grid sizes. |
@@ -83,13 +83,17 @@ there’s nothing to memorise.
 
 ## Highlights
 
-- **Made on device** — Sudoku grids (guaranteed *unique* solution) and Minesweeper
-  boards are generated fresh every time. Nonograms are hand‑drawn pixel‑art pictures,
-  each verified to be *uniquely* solvable from its clues.
+- **Fresh every time** — Sudoku grids (guaranteed *unique* solution) and Minesweeper
+  boards are generated on device. Hard / Expert / Extreme Sudokus come from a bank
+  graded offline by the *technique* they require (pairs & wings → “what if” chains →
+  chains inside chains), reshuffled on every game so you never see the same grid.
+  Nonograms are hand‑drawn pixel‑art pictures, each verified to be *uniquely*
+  solvable from its clues.
 - **Real opponents** — the duel games use a proper game‑tree search (minimax /
   alpha‑beta / MCTS). Easy plays loose, Hard plays sharp.
 - **Auto‑resume + manual saves** — close mid‑game and it’s right there when you
-  reopen it; every game also keeps up to 10 manual saves, persisted as JSON in
+  reopen it; every game also keeps up to 10 manual saves (a “Saved ✓” confirms each one;
+  past 10 the oldest makes room), persisted as JSON in
   the plugin's private storage (kept across sessions, no permission prompt).
 - **Family play** — pick 2–4 players, give each a **name and an emoji** (taken
   emojis grey out), with a big “whose turn” indicator.
@@ -122,11 +126,13 @@ device (check it in the device settings):
 | Your Chauvet version | Download |
 |---|---|
 | Older than `3.29.43` (Manta/Nomad) / `2.26.40` (A5 X / A6 X) | **[v0.28.7](../../releases/tag/v0.28.7)** |
-| `3.29.43` (Manta/Nomad) / `2.26.40` (A5 X / A6 X) or later | **[v1.0.1](../../releases/tag/v1.0.1)** |
+| `3.29.43` (Manta/Nomad) / `2.26.40` (A5 X / A6 X) or later | **[v1.0.3](../../releases/tag/v1.0.3)** |
 
-Both builds carry the same games. **v1.0.1** is rebuilt for `sn-plugin-lib`
-0.1.65 and keeps its saves in the plugin's private storage (no file-permission
-prompt); once these firmware versions ship publicly it becomes the main build.
+**v1.x** is rebuilt for `sn-plugin-lib` 0.1.65 and keeps its saves in the
+plugin's private storage (no file-permission prompt); once these firmware
+versions ship publicly it becomes the main build. New features (Expert / Extreme
+Sudoku, 103 Nonograms, Restart board…) land in v1.x only — see the
+[CHANGELOG](CHANGELOG.md).
 Installing the wrong build shows *"package not compatible"* or the plugin does
 nothing.
 

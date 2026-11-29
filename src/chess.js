@@ -163,7 +163,7 @@ function applyMove(st, m) {
   if (m.promo) b[m.to] = white ? m.promo : m.promo.toLowerCase();
   // castling rights
   if (lp === 'k') { if (white) { n.castle.K = false; n.castle.Q = false; } else { n.castle.k = false; n.castle.q = false; } }
-  if (m.from === 60 || m.to === 60) n.castle.Q = false; // a1
+  if (m.from === 56 || m.to === 56) n.castle.Q = false; // a1
   if (m.from === 63 || m.to === 63) n.castle.K = false; // h1
   if (m.from === 0 || m.to === 0) n.castle.q = false;   // a8
   if (m.from === 7 || m.to === 7) n.castle.k = false;   // h8
